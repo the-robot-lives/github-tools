@@ -1,5 +1,8 @@
 # Changelog — utilities/shell/github-utils
 
+## 2026-12-22
+- Added `zai-quota` — reports z.ai quota windows, credits and reset times as text or `--json`; installed by `make install`
+
 ## 2026-10-28
 - docs: add AGENT-README.md (agent orientation)
 
