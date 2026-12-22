@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""zai-quota — report z.ai quota: token windows + MCP/web-search credits.
+
+Hits GET https://api.z.ai/api/monitor/usage/quota/limit with the first
+credential that authenticates. Credential NAMES are reported; values never are.
+
+Resolution order (first that answers wins):
+  1. env ZAI_SUB_KEY          token-plan key (what run-claude's zai-pro lane uses)
+  2. env ZAI_API_KEY          pay-as-you-go key (verified on this endpoint)
+  3. env ZAI_DEFAULT_API_KEY
+  4. dc fallback (verify arg shape against docs/secret-management.md)
+
+The API reports token windows as percentage-of-window-used (remaining is
+100 - percentage) and the TIME_LIMIT credit pool as real counts.
+nextResetTime is epoch MILLISECONDS; z.ai's own error messages quote a
+UTC+8 clock, so all times here are converted to LOCAL.
+
+Usage:
+  zai-quota                 human-readable report
+  zai-quota --json          normalized JSON report
+  zai-quota --key-env NAME  restrict to this env var (repeatable)
+  zai-quota --no-dc         skip the dc fallback
+  zai-quota --timeout SECS  per-request timeout in seconds (default 10)
+
+Exit codes:
+  0  report printed
+  1  no credential answered (none found, auth failed, or network)
+  2  usage error
+"""
+
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+ENDPOINT = "https://api.z.ai/api/monitor/usage/quota/limit"
+ENV_KEY_ORDER = ["ZAI_SUB_KEY", "ZAI_API_KEY", "ZAI_DEFAULT_API_KEY"]
+# (dc get <pool> <dotted-key>) — CONFIRM this shape against
+# docs/secret-management.md before relying on the dc lane.
+DC_KEY_SPECS = [("inference", "zai.apikey"), ("inference", "zai.key")]
+
+
+def parse_args(argv):
+    opts = {
+        "json": False,
+        "key_envs": [],
+        "dc": True,
+        "timeout": 10,
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            opts["json"] = True
+        elif a == "--no-dc":
+            opts["dc"] = False
+        elif a == "--key-env":
+            i += 1
+            if i >= len(argv):
+                raise SystemExit("--key-env needs a name")
+            opts["key_envs"].append(argv[i])
+        elif a == "--timeout":
+            i += 1
+            opts["timeout"] = int(argv[i])
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            raise SystemExit(0)
+        else:
+            raise SystemExit(f"unknown argument: {a}")
+        i += 1
+    return opts
+
+
+def dc_get(pool, dotted_key, timeout):
+    try:
+        ran = subprocess.run(
+            ["dc", "get", pool, dotted_key, "--reveal", "--raw"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    value = ran.stdout.strip()
+    return value if ran.returncode == 0 and value else None
+
+
+def fetch(key, timeout):
+    req = urllib.request.Request(
+        ENDPOINT,
+        headers={"Authorization": key, "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode())
+    if not body.get("success"):
+        raise RuntimeError(f"code={body.get('code')} msg={body.get('msg')}")
+    return body["data"]
+
+
+def try_credentials(opts):
+    """Yield (source_name, key) pairs; names only are ever reportable."""
+    env_names = opts["key_envs"] or ENV_KEY_ORDER
+    attempts = []
+    for name in env_names:
+        value = os.environ.get(name)
+        if not value:
+            attempts.append((name, "not set"))
+            continue
+        yield name, value, attempts
+    if opts["dc"]:
+        for pool, dotted in DC_KEY_SPECS:
+            label = f"dc:{pool}.{dotted}"
+            value = dc_get(pool, dotted, opts["timeout"])
+            if not value:
+                attempts.append((label, "not available"))
+                continue
+            yield label, value, attempts
+
+
+def bar(pct, width=12):
+    filled = max(0, min(width, int(round(pct / 100 * width))))
+    return "█" * filled + "░" * (width - filled)
+
+
+def fmt_local(ms):
+    return datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M %Z")
+
+
+def humanize(ms):
+    mins = max(0, int(ms // 60_000))
+    days, rem = divmod(mins, 1440)
+    hours, mins = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {mins:02d}m"
+    return f"{mins}m"
+
+
+def window_label(unit, number, ms_left):
+    """z.ai sends opaque unit codes; label by remaining length when the
+    reset time makes the window unambiguous (5-hour vs weekly)."""
+    if unit == 5 and number == 1:
+        return "5-hour window"
+    if ms_left is None:
+        return f"window (unit {unit} x {number})"
+    hours_left = ms_left / 3_600_000
+    if hours_left <= 5.5:
+        return "5-hour window"
+    if hours_left <= 8 * 24:
+        return "weekly window"
+    return f"window (unit {unit} x {number})"
+
+
+def normalize(data):
+    now_ms = int(datetime.now().timestamp() * 1000)
+    limits = []
+    for lim in data.get("limits", []):
+        nrt = lim.get("nextResetTime")
+        ms_left = (nrt - now_ms) if nrt else None
+        entry = {
+            "type": lim.get("type"),
+            "used_pct": lim.get("percentage", 0),
+            "next_reset_epoch_ms": nrt,
+            "next_reset_local": fmt_local(nrt) if nrt else None,
+            "resets_in": humanize(ms_left) if ms_left is not None else None,
+        }
+        if lim.get("type") == "TOKENS_LIMIT":
+            entry["label"] = window_label(lim.get("unit"), lim.get("number"), ms_left)
+            entry["unit"] = lim.get("unit")
+            entry["number"] = lim.get("number")
+            entry["remaining_pct"] = max(0, 100 - entry["used_pct"])
+        elif lim.get("type") == "TIME_LIMIT":
+            entry["label"] = "MCP / web-search credits"
+            entry["credits_total"] = lim.get("usage")
+            entry["credits_used"] = lim.get("currentValue")
+            entry["credits_remaining"] = lim.get("remaining")
+            entry["by_model"] = [
+                {"model": d.get("modelCode"), "usage": d.get("usage")}
+                for d in lim.get("usageDetails", [])
+            ]
+        else:
+            entry["label"] = lim.get("type", "unknown")
+        limits.append(entry)
+    return {"level": data.get("level"), "limits": limits}
+
+
+def render_text(report, source):
+    lines = [f"z.ai quota — via {source} · account tier: {report['level']}", ""]
+    for e in report["limits"]:
+        if e["type"] == "TOKENS_LIMIT":
+            tail = f"{e['remaining_pct']}% left"
+        elif e["type"] == "TIME_LIMIT":
+            tail = f"{e['credits_remaining']} of {e['credits_total']} credits left"
+        else:
+            tail = ""
+        reset = f"resets {e['next_reset_local']} (in {e['resets_in']})" if e["next_reset_local"] else "no reset time reported"
+        lines.append(
+            f"  {e['label']:<24} {bar(e['used_pct'])}  "
+            f"{e['used_pct']:>3}% used   {tail:<28} {reset}"
+        )
+        if e["type"] == "TIME_LIMIT" and e["by_model"]:
+            per_model = " · ".join(f"{m['model']} {m['usage']}" for m in e["by_model"])
+            lines.append(f"  {'':<24} by model: {per_model}")
+    return "\n".join(lines)
+
+
+def main():
+    opts = parse_args(sys.argv[1:])
+    last_error = "no credentials configured"
+    for source, key, attempts in try_credentials(opts):
+        try:
+            data = fetch(key, opts["timeout"])
+        except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError, OSError) as err:
+            last_error = f"{source}: {err}"
+            continue
+        report = normalize(data)
+        report["source"] = source
+        if opts["json"]:
+            print(json.dumps(report, indent=2))
+        else:
+            print(render_text(report, source))
+        return 0
+    print(f"zai-quota: {last_error}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

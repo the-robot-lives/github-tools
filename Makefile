@@ -22,7 +22,7 @@ test-cov: compile
 
 install: compile
 	@mkdir -p $(INSTALL_DIR)
-	@for f in bin/submodule-* bin/gh-wait bin/agh; do \
+	@for f in bin/submodule-* bin/gh-wait bin/agh bin/zai-quota; do \
 		install -m 755 "$$f" "$(INSTALL_DIR)/$$(basename $$f)"; \
 		echo "✓ Installed $$(basename $$f)"; \
 	done
