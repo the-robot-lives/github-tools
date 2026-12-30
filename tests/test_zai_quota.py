@@ -124,6 +124,31 @@ def case_malformed_history():
     print("ok: malformed history tolerated")
 
 
+def case_non_integer_history():
+    """String or boolean values inside nrts are dropped, not crash fodder."""
+    zq.HISTORY_PATH = os.path.join(TMP, "strs.json")
+    with open(zq.HISTORY_PATH, "w") as f:
+        json.dump({"6x1": {"nrts": ["not-a-number", True, 1000, 1000 + HOUR]},
+                   "3x5": {"nrts": [1000, 1000 + 7 * DAY]}}, f)
+    a = entry(6, 1, 2000)
+    b = entry(3, 5, 1000 + 7 * DAY + 1000)
+    zq.learn_and_disambiguate([a, b])  # must not raise
+    assert (a["label"], b["label"]) == ("5-hour window", "weekly window"), \
+        (a["label"], b["label"])
+    print("ok: non-integer history filtered")
+
+
+def case_fresh_directory():
+    """A first run with no state directory must still record and save."""
+    zq.HISTORY_PATH = os.path.join(TMP, "nested", "deep", "window-history.json")
+    a = entry(6, 1, 3000)
+    b = entry(3, 5, 4000)
+    zq.learn_and_disambiguate([a, b])  # must not raise
+    stored = json.load(open(zq.HISTORY_PATH))
+    assert stored["6x1"]["nrts"] == [3000], stored
+    print("ok: fresh directory created and recorded")
+
+
 if __name__ == "__main__":
     try:
         case_learned()
@@ -133,6 +158,8 @@ if __name__ == "__main__":
         case_no_collision()
         case_drift()
         case_malformed_history()
+        case_non_integer_history()
+        case_fresh_directory()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print("ALL PASS")

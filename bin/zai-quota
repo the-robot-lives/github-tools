@@ -172,10 +172,13 @@ def load_history():
             data = json.load(f)
         if not isinstance(data, dict):
             return {}
-        # Tolerate hand-edited or older records: only dicts with a list survive.
-        return {k: v for k, v in data.items()
+        # Tolerate hand-edited or older records: keep only int reset times
+        # (sorted), so verdict arithmetic can never raise on bad values.
+        return {k: {"nrts": sorted(x for x in v.get("nrts", [])
+                                   if isinstance(x, int) and not isinstance(x, bool))}
+                for k, v in data.items()
                 if isinstance(v, dict) and isinstance(v.get("nrts"), list)}
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         return {}
 
 
@@ -204,29 +207,35 @@ def learn_and_disambiguate(token_entries):
     pair is proven rolling the other is the weekly one. Unknown histories
     get honest generic labels instead of a possibly wrong guess. Mutates
     labels in place."""
-    lock_path = HISTORY_PATH + ".lock"
+    history = load_history()
+    lock_f = None
     try:
-        lock_f = open(lock_path, "a+")
+        # The state directory must exist before the lock file can be opened.
+        os.makedirs(os.path.dirname(HISTORY_PATH), exist_ok=True)
         try:
             import fcntl
+            lock_f = open(HISTORY_PATH + ".lock", "a+")
             fcntl.flock(lock_f, fcntl.LOCK_EX)
-            history = load_history()
-            for e in token_entries:
-                key = code_key(e)
-                nrt = e.get("next_reset_epoch_ms")
-                rec = history.get(key) or {"nrts": []}
-                if nrt:
-                    nrts = rec.get("nrts", [])
-                    if nrts and abs(nrt - nrts[-1]) < 3_600_000:
-                        nrts[-1] = nrt  # same reading with sub-hour drift: replace
-                    elif nrt not in nrts:
-                        rec["nrts"] = (nrts + [nrt])[-40:]
-                history[key] = rec
-            save_history(history)
-        finally:
-            lock_f.close()
+            history = load_history()  # re-read under the lock
+        except (ImportError, OSError):
+            lock_f = None  # no locking on this platform: record without it
+        for e in token_entries:
+            key = code_key(e)
+            nrt = e.get("next_reset_epoch_ms")
+            rec = history.get(key) or {"nrts": []}
+            if nrt:
+                nrts = rec.get("nrts", [])
+                if nrts and abs(nrt - nrts[-1]) < 3_600_000:
+                    nrts[-1] = nrt  # same reading with sub-hour drift: replace
+                elif nrt not in nrts:
+                    rec["nrts"] = (nrts + [nrt])[-40:]
+            history[key] = rec
+        save_history(history)
     except OSError:
-        history = load_history()  # unlabeled fallback: record without lock
+        pass  # labeling still works without history
+    finally:
+        if lock_f:
+            lock_f.close()
 
     HOUR = 3_600_000
 
