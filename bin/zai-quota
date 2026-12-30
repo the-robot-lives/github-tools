@@ -155,6 +155,91 @@ def window_label(unit, number, ms_left):
     return f"window (unit {unit} x {number})"
 
 
+# The time heuristic above mislabels the weekly window inside its final ~5.5
+# hours ("5-hour window" twice in the pane). Disambiguate by learning each
+# (unit x number) code's reset behaviour: a rolling nextResetTime that changes
+# between runs is the 5-hour window; one that holds the same value for days is
+# the weekly window. History lives in XDG state; first runs fall back to
+# honest generic labels until the codes are learned.
+HISTORY_PATH = os.path.expanduser(
+    os.path.join(os.environ.get("XDG_STATE_HOME", "~/.local/state"),
+                 "zai-quota", "window-history.json"))
+
+
+def load_history():
+    try:
+        with open(HISTORY_PATH) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_history(history):
+    try:
+        os.makedirs(os.path.dirname(HISTORY_PATH), exist_ok=True)
+        tmp = HISTORY_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(history, f)
+        os.replace(tmp, HISTORY_PATH)
+    except OSError:
+        pass  # labeling still works without history
+
+
+def code_key(entry):
+    return f"{entry.get('unit')}x{entry.get('number')}"
+
+
+def learn_and_disambiguate(token_entries):
+    """Record reset times; when two token windows share a label, rename them
+    using learned behaviour: the 5-hour window resets at most every 5 hours,
+    so consecutive distinct reset times within ~12h mark it as rolling; the
+    weekly window's reset times sit ~7 days apart. Unknown histories get
+    honest generic labels instead of a possibly wrong guess. Mutates labels
+    in place."""
+    history = load_history()
+    for e in token_entries:
+        key = code_key(e)
+        nrt = e.get("next_reset_epoch_ms")
+        rec = history.get(key) or {"nrts": []}
+        if nrt:
+            nrts = rec["nrts"]
+            if nrts and abs(nrt - nrts[-1]) < 3_600_000:
+                nrts[-1] = nrt  # same reading with sub-hour drift: replace
+            elif nrt not in nrts:
+                rec["nrts"] = (nrts + [nrt])[-40:]
+        history[key] = rec
+    save_history(history)
+
+    HOUR = 3_600_000
+
+    def verdict(rec):
+        nrts = sorted(rec.get("nrts", []))
+        if len(nrts) < 2:
+            return None
+        gaps = [b - a for a, b in zip(nrts, nrts[1:])]
+        if min(gaps) <= 12 * HOUR:
+            return "rolling"  # resets within hours: the 5-hour window
+        if min(gaps) >= 24 * HOUR:
+            return "fixed"    # resets about a week apart: the weekly window
+        return None
+
+    from collections import Counter
+    counts = Counter(e["label"] for e in token_entries)
+    duplicated = {label for label, n in counts.items() if n > 1}
+    for label in duplicated:
+        group = [e for e in token_entries if e["label"] == label]
+        verdicts = [verdict(history[code_key(e)]) for e in group]
+        if verdicts.count("rolling") == 1:
+            for e, v in zip(group, verdicts):
+                e["label"] = "5-hour window" if v == "rolling" else "weekly window"
+        else:
+            # Nothing conclusive yet: keep the labels honest instead of wrong.
+            for e in group:
+                e["label"] = (f"token window (resets in {e['resets_in']})"
+                              if e.get("resets_in") else "token window")
+
+
 def normalize(data):
     now_ms = int(datetime.now().timestamp() * 1000)
     limits = []
@@ -185,6 +270,8 @@ def normalize(data):
         else:
             entry["label"] = lim.get("type", "unknown")
         limits.append(entry)
+    learn_and_disambiguate(
+        [e for e in limits if e["type"] == "TOKENS_LIMIT"])
     return {"level": data.get("level"), "limits": limits}
 
 
