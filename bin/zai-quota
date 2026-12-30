@@ -189,8 +189,12 @@ def save_history(history):
         with open(tmp, "w") as f:
             json.dump(history, f)
         os.replace(tmp, HISTORY_PATH)
-    except OSError:
-        pass  # labeling still works without history
+    except OSError as exc:
+        # Not silent: the pane keeps working, but the user should know why
+        # the labels may stay generic ("token window (resets in ...)").
+        print(f"zai-quota: could not persist reset history ({exc}); "
+              "window labels may stay generic until this is fixed",
+              file=sys.stderr)
 
 
 def code_key(entry):
@@ -215,8 +219,13 @@ def learn_and_disambiguate(token_entries):
         try:
             import fcntl
             lock_f = open(HISTORY_PATH + ".lock", "a+")
-            fcntl.flock(lock_f, fcntl.LOCK_EX)
-            history = load_history()  # re-read under the lock
+            try:
+                fcntl.flock(lock_f, fcntl.LOCK_EX)
+            except OSError:
+                lock_f.close()  # flock failed: close before the unlocked path
+                lock_f = None
+            if lock_f:
+                history = load_history()  # re-read under the lock
         except (ImportError, OSError):
             lock_f = None  # no locking on this platform: record without it
         for e in token_entries:
@@ -231,8 +240,11 @@ def learn_and_disambiguate(token_entries):
                     rec["nrts"] = (nrts + [nrt])[-40:]
             history[key] = rec
         save_history(history)
-    except OSError:
-        pass  # labeling still works without history
+    except OSError as exc:
+        # Same visibility rule as save_history: degrade, but say why.
+        print(f"zai-quota: reset history update failed ({exc}); "
+              "window labels may stay generic until this is fixed",
+              file=sys.stderr)
     finally:
         if lock_f:
             lock_f.close()
