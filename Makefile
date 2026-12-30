@@ -16,6 +16,7 @@ test: compile
 	@bash -n bin/submodule-status && echo "✓ bin/submodule-status"
 	@python3 tests/test_submodule_status.py
 	@python3 tests/test_gh_wait.py
+	@python3 tests/test_zai_quota.py
 
 test-cov: compile
 	@python3 -m pytest tests -q --cov --cov-report=term
